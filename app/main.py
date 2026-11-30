@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
+import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .forwarder import UpstreamError, forward_get
+from .forwarder import UpstreamError, forward_get, probe_identity
 from .schemas import (
     AbortResyncResponse,
     BatchRequest,
@@ -23,6 +24,8 @@ from .schemas import (
     ResyncStartResponse,
     StartSubscriptionResponse,
     StatusResponse,
+    VerifyResponse,
+    normalize_address,
 )
 from .service import DrillError, RoutingService, parse_initial_slices
 
@@ -40,7 +43,11 @@ DESCRIPTION = """
 * 没有任何就绪地址时转发返回 503；
 * 订阅断线后可分批提交全量清单，全部批次到齐前照旧用旧表转发，
   到齐后一次性换表；
-* 断开的订阅如果迟到提交事件，会被拒绝且不影响转发。
+* 断开的订阅如果迟到提交事件，会被拒绝且不影响转发；
+* 地址可在分片里登记可选的 Pod UID，`GET /verify` 按地址核验身份：
+  各就绪分片登记完整且一致时才 GET 后端，对照其 `backend_id` 报告预期/实际身份；
+  探测在途期间分片更新照常生效，若该地址一度失去核验资格或 UID 变过，
+  结论记为 `stale`（即使已恢复）。
 
 `GET /` 是转发入口，`GET /status` 可观察当前表、轮询游标和各计数器。
 """
@@ -125,6 +132,89 @@ def forward(request: Request):
         "rotation_index": selection["index"],
         "generation": selection["generation"],
         "upstream": result["body"],
+    }
+
+
+# ------------------------------------------------------------------- verify
+
+
+@app.get(
+    "/verify",
+    response_model=VerifyResponse,
+    summary="按地址核验后端身份（登记 UID 对照后端 backend_id）",
+    tags=["verify"],
+    responses={
+        200: {"description": "核验结论（无论结果如何都返回 200，看 outcome 字段）"},
+        422: {"description": "地址格式非法"},
+    },
+)
+def verify(
+    address: str = Query(
+        ...,
+        description="要核验的后端地址（与分片登记相同的归一化形式）",
+        examples=["http://backend-a:9000"],
+    ),
+    timeout: float = Query(
+        DEFAULT_TIMEOUT,
+        gt=0,
+        le=30,
+        description="探测超时（秒）；后端延迟回包时需相应调大",
+    ),
+    probe_delay_ms: int = Query(
+        0,
+        ge=0,
+        le=60_000,
+        description="让样例后端延迟回包的毫秒数，用于演示探测在途期间的分片更新",
+    ),
+) -> dict:
+    try:
+        normalized = normalize_address(address)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    begin = service.begin_verification(normalized)
+    if not begin["eligible"]:
+        return {
+            "address": normalized,
+            "outcome": begin["outcome"],
+            "registrations": begin["registrations"],
+            "generation_start": begin["generation"],
+            "generation_end": service.generation,
+        }
+
+    body: dict | None = None
+    probe_error: str | None = None
+    started = time.perf_counter()
+    try:
+        result = probe_identity(normalized, timeout, probe_delay_ms or None)
+        body = result["body"]
+    except UpstreamError as exc:
+        probe_error = str(exc)
+    finally:
+        duration_ms = (time.perf_counter() - started) * 1000
+        stale = service.end_verification(begin["token"])
+
+    if probe_error is not None:
+        outcome = "probe_failed"
+    elif stale["stale_reason"] is not None:
+        outcome = "stale"
+    else:
+        outcome = "match" if body.get("backend_id") == begin["expected_uid"] else "mismatch"
+    service.record_verify_outcome(outcome)
+
+    return {
+        "address": normalized,
+        "outcome": outcome,
+        "expected_uid": begin["expected_uid"],
+        "actual_uid": body.get("backend_id") if body else None,
+        "backend": body.get("backend") if body else None,
+        "registrations": begin["registrations"],
+        "probe_error": probe_error,
+        "probe_duration_ms": round(duration_ms, 1),
+        "stale_reason": stale["stale_reason"],
+        "stale_detail": stale["stale_detail"],
+        "generation_start": begin["generation"],
+        "generation_end": stale["generation"],
     }
 
 

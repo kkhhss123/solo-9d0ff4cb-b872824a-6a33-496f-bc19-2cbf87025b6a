@@ -24,6 +24,10 @@ class Endpoint:
 
     address: str
     ready: bool = True
+    # Optional Pod UID registered for this address (EndpointSlice addresses may
+    # carry it; the drill treats it as free-form and compares it with the
+    # backend_id the sample backend reports).
+    pod_uid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,10 @@ class Snapshot:
     sources: dict[str, tuple[str, ...]]
     # address -> the slices that mark it ready (readiness is an OR over slices)
     ready_sources: dict[str, tuple[str, ...]]
+    # address -> (slice name, registered pod uid) for every slice that marks it
+    # ready, ordered by slice name; the identity check reads this to decide
+    # whether an address has a complete, unambiguous registration.
+    ready_registrations: dict[str, tuple[tuple[str, str | None], ...]]
 
 
 class RoundRobin:
@@ -94,6 +102,7 @@ def build_snapshot(slices: Iterable[Slice]) -> Snapshot:
     ordered = sorted(slices, key=lambda s: s.name)
     sources: dict[str, list[str]] = {}
     ready_sources: dict[str, list[str]] = {}
+    ready_registrations: dict[str, list[tuple[str, str | None]]] = {}
     ready: list[str] = []
     seen_ready: set[str] = set()
 
@@ -103,6 +112,7 @@ def build_snapshot(slices: Iterable[Slice]) -> Snapshot:
             if not ep.ready:
                 continue
             _append_unique(ready_sources, ep.address, sl.name)
+            ready_registrations.setdefault(ep.address, []).append((sl.name, ep.pod_uid))
             if ep.address not in seen_ready:
                 seen_ready.add(ep.address)
                 ready.append(ep.address)
@@ -111,4 +121,7 @@ def build_snapshot(slices: Iterable[Slice]) -> Snapshot:
         ready_addresses=tuple(ready),
         sources={addr: tuple(sources[addr]) for addr in sorted(sources)},
         ready_sources={addr: tuple(ready_sources[addr]) for addr in sorted(ready_sources)},
+        ready_registrations={
+            addr: tuple(ready_registrations[addr]) for addr in sorted(ready_registrations)
+        },
     )

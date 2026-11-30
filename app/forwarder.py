@@ -42,3 +42,16 @@ def forward_get(address: str, path: str, timeout: float) -> dict:
     if not isinstance(body, dict):
         raise UpstreamError(f"upstream {url} returned a non-object JSON body")
     return {"status_code": response.status_code, "body": body}
+
+
+def probe_identity(address: str, timeout: float, delay_ms: int | None = None) -> dict:
+    """GET the identity document of the backend at ``address``.
+
+    ``delay_ms`` is forwarded to the sample backend's built-in delay knob so
+    the drill can keep a probe in flight while the shard table is updated.
+    """
+
+    path = "/"
+    if delay_ms:
+        path = f"/?delay_ms={delay_ms}"
+    return forward_get(address, path, timeout)

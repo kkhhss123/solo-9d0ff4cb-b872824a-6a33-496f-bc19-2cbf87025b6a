@@ -9,18 +9,22 @@
 - **订阅断线后全量重列**：可分多批提交完整分片清单；全部到齐前继续用旧表转发，
   到齐后一次性原子换表。
 - **迟到事件隔离**：已断开的订阅再提交事件会被拒绝，且不影响当前转发表。
-- **可视化**：`/docs`（Swagger UI）可直接完成迁片、重列和转发的全部演示；
-  `/status` 展示当前分片表、地址来源、轮询位置和计数。
+- **按地址核验身份**：EndpointSlice 地址可登记可选的 Pod UID；
+  `GET /verify?address=...` 以已生效分片为准，各就绪分片登记完整且一致时才
+  GET 后端，对照其 `backend_id` 报告预期/实际身份；探测在途期间分片更新照常
+  生效，该地址一度失去核验资格或 UID 变过则结论记为 `stale`（即使已恢复）。
+- **可视化**：`/docs`（Swagger UI）可直接完成迁片、重列、转发和身份核验的
+  全部演示；`/status` 展示当前分片表、地址来源、轮询位置和计数。
 
 ## 目录
 
 ```
 app/
-  main.py        FastAPI 路由（转发、订阅、重列、状态）
-  service.py     分片状态机：增量事件、分批全量重列、原子换表
-  registry.py    分片 -> 去重就绪地址快照 + 轮询游标
-  forwarder.py   对选中后端的 HTTP GET
-  backend.py     两台样例后端（返回自身身份）
+  main.py        FastAPI 路由（转发、订阅、重列、状态、身份核验）
+  service.py     分片状态机：增量事件、分批全量重列、原子换表、核验 watcher
+  registry.py    分片 -> 去重就绪地址快照（含各就绪分片登记的 pod_uid）+ 轮询游标
+  forwarder.py   对选中后端的 HTTP GET / 身份探测
+  backend.py     两台样例后端（返回自身身份，可延迟回包）
   schemas.py     请求/响应模型与地址校验
 scripts/demo.sh  端到端演练脚本（真实 HTTP，带断言）
 tests/           pytest 用例（stub 掉出站请求）
@@ -37,7 +41,10 @@ docker compose ps            # backend-a / backend-b / gateway 均 healthy
 - 网关：<http://127.0.0.1:8000>，文档：<http://127.0.0.1:8000/docs>
 - 样例后端：`backend-a:9000`、`backend-b:9000`（仅在 compose 网络内暴露）
 - 网关启动时用 `DRILL_INITIAL_SLICES` 载入初始分片（见 `docker-compose.yml`），
-  两台后端各就绪一条地址。
+  两台后端各就绪一条地址，并登记与各自 `BACKEND_ID` 一致的 `pod_uid`
+  （`a` / `b`），可直接演示身份核验。
+- 样例后端可延迟回包：`?delay_ms=` 查询参数或 `BACKEND_DELAY_MS` 环境变量
+  （两者取较大者，上限 60s），用于演示探测在途期间的分片更新。
 
 不想用 Docker 时也可直接本机跑：
 
@@ -84,6 +91,24 @@ DRILL_A=http://127.0.0.1:19001 DRILL_B=http://127.0.0.1:19002 \
    `GET /status` 显示分片表未变。
 6. **观察** — `GET /status` 看 `generation`、`address_sources`、
    `round_robin_cursor`、`selections` 与 `recent_events`。
+7. **身份核验** — `POST /admin/reset` 载入带 `pod_uid` 的分片：
+   ```json
+   {"slices":[{"name":"id-slice","endpoints":[
+     {"address":"http://backend-a:9000","ready":true,"pod_uid":"a"},
+     {"address":"http://backend-b:9000","ready":true,"pod_uid":"b"}]}]}
+   ```
+   然后 `GET /verify?address=http://backend-a:9000`：`outcome=match`，
+   `expected_uid` 与 `actual_uid` 都是 `a`。把 `id-slice` 里 A 的 `pod_uid`
+   改成旧值（模拟 Pod 已换、登记未更新）再核验：`outcome=mismatch`，
+   预期 `stale-uid`、实际 `a`。某就绪分片不填 `pod_uid` 得 `uid_missing`，
+   两片填不同值得 `uid_conflict`，响应的 `registrations` 列出各就绪分片的
+   登记值；把 A 标成未就绪得 `not_ready`（不发探测）。
+8. **在途更新** — `GET /verify?address=...&probe_delay_ms=3000&timeout=15`
+   让样例后端延迟 3 秒回包，趁探测在途提交分片事件：
+   - 把 A 的 UID 改成别的再改回来：结论 `stale`（`stale_reason=uid_changed`），
+     即使登记已恢复；
+   - 把 A 迁到另一分片（UID 不变）或只调整其他地址：结论照常 `match`。
+   探测期间分片更新照常生效，互不影响。
 
 ## 行为约定
 
@@ -97,6 +122,11 @@ DRILL_A=http://127.0.0.1:19001 DRILL_B=http://127.0.0.1:19002 \
 | 选中后端不可达 | 返回 `503 upstream_error`（后端有响应但非 200 时为 `502`） |
 | 断开订阅 | 转发表保持不变；后续事件 `409`，计数 `events_rejected` |
 | 重列期间 | 拒绝开启新订阅和提交增量事件，避免与全量清单互相覆盖 |
+| 核验资格 | 以已生效分片为准：该地址有就绪记录、且每份就绪登记都填了同一个 `pod_uid` 才发 GET 探测 |
+| 登记缺项 / 冲突 | 不发探测，`outcome=uid_missing / uid_conflict`，`registrations` 列出各就绪分片登记值 |
+| 未就绪 / 探测失败 | 分别报告 `not_ready`（无就绪记录）与 `probe_failed`（GET 失败，含原因） |
+| 身份对照 | 探测成功且登记未失格：后端 `backend_id` 等于登记 UID 为 `match`，否则 `mismatch`，均报告预期与实际身份 |
+| 探测在途 | 分片更新照常生效；该地址始终登记完整一致且 UID 不变（含迁片、调整其他地址）则结论照常；一度失格或 UID 变过则 `stale`，即使已恢复 |
 
 实现要点：读路径（选地址、`/status`）只在锁内取一次不可变快照引用，转发本身
 不持锁；写路径先构建完整新快照再整体赋值，所以任何时刻读到的都是整张旧表或
@@ -106,13 +136,16 @@ DRILL_A=http://127.0.0.1:19001 DRILL_B=http://127.0.0.1:19002 \
 
 ```bash
 .venv/bin/ruff check app tests
-.venv/bin/python -m pytest          # 16 passed
+.venv/bin/python -m pytest          # 29 passed
 ./scripts/demo.sh http://127.0.0.1:8000
 ```
 
 `pytest` 覆盖：多片同址去重、就绪 OR、503、轮询顺序、增量增删、乱序分批重列、
 收齐前旧表、收齐后换表、重列放弃、迟到事件拒绝、重列期间拒绝增量、跨批复用
-分片名冲突、未知 ID、输入校验、原子换表期间并发读不出现混合表、`/status` 计数。
+分片名冲突、未知 ID、输入校验、原子换表期间并发读不出现混合表、`/status` 计数；
+身份核验的 match / mismatch / not_ready / uid_missing / uid_conflict /
+probe_failed、非法地址、探测在途期间 UID 反复、就绪登记短暂丢失、重置、
+重列提交与迁片等场景，以及 `/status` 展示 `pod_uid`。
 
 ## 已知边界（余项）
 
@@ -121,3 +154,9 @@ DRILL_A=http://127.0.0.1:19001 DRILL_B=http://127.0.0.1:19002 \
   便于跨容器直连；接入真实集群时需把地址换成 `ip:port` 并配套解析。
 - 全量重列目前要求先断开订阅；如果运行期仍有活动订阅，重列接口会返回 `409`。
 - 选中后端失败不会自动重试另一台（演练只关心选路与分片表语义）。
+- 核验探测的是后端 `/` 身份文档；真实集群更可能探一个专用身份接口或读
+  Downward API 暴露的 Pod UID。
+- `stale` 判定以"已提交的表"为粒度：两次换表之间的中间态本系统不可观测，
+  每次换表提交时都会重新评估在途核验。
+- 核验 watcher 只在探测在途期间存在，回包即注销；进程退出时未完成的核验
+  随之消失（与整体内存态一致）。

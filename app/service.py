@@ -42,6 +42,26 @@ class ConflictError(DrillError):
     code = "conflict"
 
 
+def _initial_counters() -> dict[str, int]:
+    return {
+        "forward_ok": 0,
+        "forward_upstream_error": 0,
+        "forward_no_ready": 0,
+        "events_applied": 0,
+        "events_rejected": 0,
+        "resync_committed": 0,
+        "resync_batches_received": 0,
+        "resync_aborted": 0,
+        "verify_match": 0,
+        "verify_mismatch": 0,
+        "verify_stale": 0,
+        "verify_not_ready": 0,
+        "verify_uid_missing": 0,
+        "verify_uid_conflict": 0,
+        "verify_probe_failed": 0,
+    }
+
+
 @dataclass
 class Session:
     id: str
@@ -63,10 +83,54 @@ class PendingResync:
         return [i for i in range(self.total_batches) if i not in self.batches]
 
 
+@dataclass
+class VerifyWatch:
+    """One in-flight identity verification.
+
+    Registered when a probe starts and checked against every committed table
+    until the probe answer arrives.  The first committed snapshot in which the
+    address no longer has a complete, unambiguous registration for the expected
+    uid marks the watch stale -- once stale, it stays stale, even if a later
+    commit restores the registration.
+    """
+
+    token: str
+    address: str
+    expected_uid: str
+    stale_reason: str | None = None
+    stale_detail: str | None = None
+
+
+def _registrations_of(snapshot: Snapshot, address: str) -> tuple[tuple[str, str | None], ...]:
+    return snapshot.ready_registrations.get(address, ())
+
+
+def _eligibility(
+    registrations: tuple[tuple[str, str | None], ...],
+) -> tuple[str, str | None]:
+    """Classify an address's ready registrations.
+
+    Returns ``(outcome, expected_uid)`` where outcome is one of ``eligible``,
+    ``not_ready``, ``uid_missing`` or ``uid_conflict``.
+    """
+
+    if not registrations:
+        return "not_ready", None
+    uids = {uid for _, uid in registrations}
+    if None in uids:
+        return "uid_missing", None
+    if len(uids) > 1:
+        return "uid_conflict", None
+    return "eligible", next(iter(uids))
+
+
 def _to_slice(doc: SliceIn) -> Slice:
     return Slice(
         name=doc.name,
-        endpoints=tuple(Endpoint(address=ep.address, ready=ep.ready) for ep in doc.endpoints),
+        endpoints=tuple(
+            Endpoint(address=ep.address, ready=ep.ready, pod_uid=ep.pod_uid)
+            for ep in doc.endpoints
+        ),
     )
 
 
@@ -90,18 +154,8 @@ class RoutingService:
         self._pending: PendingResync | None = None
 
         self._rr = RoundRobin()
-        self._counters: Counter[str] = Counter(
-            {
-                "forward_ok": 0,
-                "forward_upstream_error": 0,
-                "forward_no_ready": 0,
-                "events_applied": 0,
-                "events_rejected": 0,
-                "resync_committed": 0,
-                "resync_batches_received": 0,
-                "resync_aborted": 0,
-            }
-        )
+        self._watchers: dict[str, VerifyWatch] = {}
+        self._counters: Counter[str] = Counter(_initial_counters())
         self._selections: Counter[str] = Counter()
         self._events: deque[dict] = deque(maxlen=100)
         self._event_seq = 0
@@ -192,6 +246,7 @@ class RoutingService:
                 self._slices = staged
                 self._snapshot = snapshot
                 self._generation += 1
+                self._check_watchers_locked()
                 # The log entry above used the pre-commit generation; this one
                 # records the commit itself.
                 self._log(
@@ -295,6 +350,7 @@ class RoutingService:
                 self._slices = merged
                 self._snapshot = snapshot
                 self._generation += 1
+                self._check_watchers_locked()
                 self._pending = None
                 self._counters["resync_committed"] += 1
                 self._log(
@@ -354,6 +410,97 @@ class RoutingService:
         with self._lock:
             self._counters["forward_upstream_error"] += 1
 
+    # ---------------------------------------------------------- verification
+
+    def begin_verification(self, address: str) -> dict:
+        """Check the address's registration and, if eligible, arm a watcher.
+
+        The watcher is evaluated against every committed table until
+        ``end_verification`` is called, so a probe that is in flight while the
+        table changes still concludes correctly: unaffected as long as the
+        address keeps a complete, unambiguous registration for the same uid,
+        stale the moment that stops being true (even if it later recovers).
+        """
+
+        with self._lock:
+            registrations = _registrations_of(self._snapshot, address)
+            outcome, expected_uid = _eligibility(registrations)
+            view = [{"slice": name, "pod_uid": uid} for name, uid in registrations]
+            result = {
+                "registrations": view,
+                "generation": self._generation,
+            }
+            if outcome != "eligible":
+                self._counters[f"verify_{outcome}"] += 1
+                self._log(
+                    "verify_rejected",
+                    f"{address}: {outcome}; no probe sent",
+                )
+                return {**result, "eligible": False, "outcome": outcome}
+
+            token = uuid.uuid4().hex
+            self._watchers[token] = VerifyWatch(
+                token=token, address=address, expected_uid=expected_uid
+            )
+            self._log(
+                "verify_started",
+                f"{address}: probing with expected uid {expected_uid}",
+            )
+            return {
+                **result,
+                "eligible": True,
+                "token": token,
+                "expected_uid": expected_uid,
+            }
+
+    def end_verification(self, token: str) -> dict:
+        """Disarm the watcher and report whether the table stayed eligible."""
+
+        with self._lock:
+            watch = self._watchers.pop(token, None)
+            if watch is None:  # pragma: no cover - defensive
+                return {"stale_reason": None, "stale_detail": None, "generation": self._generation}
+            return {
+                "stale_reason": watch.stale_reason,
+                "stale_detail": watch.stale_detail,
+                "generation": self._generation,
+            }
+
+    def record_verify_outcome(self, outcome: str) -> None:
+        with self._lock:
+            self._counters[f"verify_{outcome}"] += 1
+            self._log("verify_completed", f"outcome={outcome}")
+
+    def _check_watchers_locked(self) -> None:
+        """Evaluate armed watchers against the just-committed table.
+
+        Must be called with the lock held, right after a new snapshot and
+        generation are installed.
+        """
+
+        if not self._watchers:
+            return
+        for watch in self._watchers.values():
+            if watch.stale_reason is not None:
+                continue  # first disqualification sticks
+            registrations = _registrations_of(self._snapshot, watch.address)
+            outcome, uid = _eligibility(registrations)
+            if outcome == "eligible" and uid == watch.expected_uid:
+                continue
+            if outcome == "eligible":
+                watch.stale_reason = "uid_changed"
+                watch.stale_detail = (
+                    f"generation {self._generation}: registered uid for {watch.address} "
+                    f"changed from {watch.expected_uid} to {uid}"
+                )
+            else:
+                watch.stale_reason = outcome
+                watch.stale_detail = (
+                    f"generation {self._generation}: {watch.address} became {outcome} "
+                    f"(registrations: {registrations!r})"
+                )
+            self._log("verify_stale", watch.stale_detail)
+
     # --------------------------------------------------------------- admin
 
     def seed(self, slices: list[SliceIn], source: str) -> None:
@@ -364,6 +511,7 @@ class RoutingService:
             self._slices = merged
             self._snapshot = build_snapshot(merged.values())
             self._generation += 1
+            self._check_watchers_locked()
             self._log(
                 "table_seeded",
                 f"{source} seeded {len(merged)} slice(s)",
@@ -374,24 +522,14 @@ class RoutingService:
             self._slices = {}
             self._snapshot = build_snapshot([])
             self._generation += 1
+            self._check_watchers_locked()
             self._sessions.clear()
             self._active_session_id = None
             self._pending = None
             self._rr = RoundRobin()
             self._selections.clear()
             self._counters.clear()
-            self._counters.update(
-                {
-                    "forward_ok": 0,
-                    "forward_upstream_error": 0,
-                    "forward_no_ready": 0,
-                    "events_applied": 0,
-                    "events_rejected": 0,
-                    "resync_committed": 0,
-                    "resync_batches_received": 0,
-                    "resync_aborted": 0,
-                }
-            )
+            self._counters.update(_initial_counters())
             self._log("admin_reset", "state cleared")
             return {
                 "generation": self._generation,
@@ -416,7 +554,8 @@ class RoutingService:
                     {
                         "name": doc.name,
                         "endpoints": [
-                            {"address": ep.address, "ready": ep.ready} for ep in doc.endpoints
+                            {"address": ep.address, "ready": ep.ready, "pod_uid": ep.pod_uid}
+                            for ep in doc.endpoints
                         ],
                     }
                 )

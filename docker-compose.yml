@@ -55,8 +55,8 @@ services:
     environment:
       DRILL_INITIAL_SLICES: >-
         [{"name":"demo-slice-a","endpoints":[
-          {"address":"http://backend-a:9000","ready":true},
-          {"address":"http://backend-b:9000","ready":true}]}]
+          {"address":"http://backend-a:9000","ready":true,"pod_uid":"a"},
+          {"address":"http://backend-b:9000","ready":true,"pod_uid":"b"}]}]
       DRILL_FORWARD_TIMEOUT: "2.0"
     ports:
       - "8000:8000"

@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main
+from app.forwarder import UpstreamError
 
 
 @pytest.fixture()
@@ -20,8 +21,21 @@ def client(monkeypatch):
         return {"status_code": 200, "body": {"backend": address}}
 
     monkeypatch.setattr(main, "forward_get", fake_forward_get)
+
+    probe_calls: list[tuple[str, int | None]] = []
+    probe_behavior: dict = {"error": None, "body": {"backend": "stub-a", "backend_id": "a"}}
+
+    def fake_probe_identity(address: str, timeout: float, delay_ms: int | None = None) -> dict:
+        probe_calls.append((address, delay_ms))
+        if probe_behavior["error"] is not None:
+            raise probe_behavior["error"]
+        return {"status_code": 200, "body": dict(probe_behavior["body"])}
+
+    monkeypatch.setattr(main, "probe_identity", fake_probe_identity)
     with TestClient(main.app) as test_client:
         test_client.calls = calls
+        test_client.probe_calls = probe_calls
+        test_client.probe_behavior = probe_behavior
         yield test_client
     main.service.reset()
 
@@ -35,6 +49,18 @@ def upsert(name: str, *endpoints: tuple[str, bool]) -> dict:
         "kind": "upsert",
         "slice_name": name,
         "endpoints": [{"address": a, "ready": r} for a, r in endpoints],
+    }
+
+
+def upsert_uid(name: str, *endpoints: tuple[str, bool, str | None]) -> dict:
+    """Upsert whose endpoints carry an optional pod_uid (None = not filled in)."""
+    return {
+        "kind": "upsert",
+        "slice_name": name,
+        "endpoints": [
+            {"address": a, "ready": r, **({"pod_uid": u} if u is not None else {})}
+            for a, r, u in endpoints
+        ],
     }
 
 
@@ -353,3 +379,252 @@ def test_reset_clears_state(client):
     assert response.status_code == 200
     assert ready(client) == []
     assert client.get("/status").json()["active_subscription"] is None
+
+
+# --------------------------------------------------------------------- verify
+
+
+def verify(client, address: str, **params) -> dict:
+    response = client.get("/verify", params={"address": address, **params})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def active_session(client) -> str:
+    return client.get("/status").json()["active_subscription"]["session_id"]
+
+
+def post_events(client, *events: dict) -> None:
+    response = client.post(
+        f"/subscription/{active_session(client)}/events", json={"events": list(events)}
+    )
+    assert response.status_code == 200, response.text
+
+
+def gated_probe(client, monkeypatch, body: dict | None = None):
+    """Swap the probe stub for one that blocks until the test releases it."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_probe(address: str, timeout: float, delay_ms: int | None = None) -> dict:
+        entered.set()
+        assert release.wait(5), "test did not release the probe"
+        return {"status_code": 200, "body": dict(body or {"backend": "stub-a", "backend_id": "a"})}
+
+    monkeypatch.setattr(main, "probe_identity", fake_probe)
+    return entered, release
+
+
+def verify_in_thread(client, address: str):
+    holder: dict = {}
+
+    def run() -> None:
+        holder["response"] = client.get("/verify", params={"address": address})
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, holder
+
+
+def test_verify_match_reports_expected_and_actual(client):
+    seed(client, upsert_uid("s1", (A, True, "a"), (B, True, "b")))
+
+    body = verify(client, A, probe_delay_ms=250)
+
+    assert body["outcome"] == "match"
+    assert body["expected_uid"] == "a"
+    assert body["actual_uid"] == "a"
+    assert body["backend"] == "stub-a"
+    assert body["registrations"] == [{"slice": "s1", "pod_uid": "a"}]
+    assert body["stale_reason"] is None
+    assert body["generation_start"] == body["generation_end"]
+    assert client.probe_calls == [(A, 250)]
+    assert client.get("/status").json()["counters"]["verify_match"] == 1
+
+
+def test_verify_mismatch_reports_expected_and_actual(client):
+    seed(client, upsert_uid("s1", (A, True, "a")))
+    client.probe_behavior["body"] = {"backend": "stub-ghost", "backend_id": "ghost"}
+
+    body = verify(client, A)
+
+    assert body["outcome"] == "mismatch"
+    assert body["expected_uid"] == "a"
+    assert body["actual_uid"] == "ghost"
+    assert client.get("/status").json()["counters"]["verify_mismatch"] == 1
+
+
+def test_verify_not_ready_never_probes(client):
+    seed(client, upsert_uid("s1", (A, False, "a")))
+
+    missing = verify(client, B)
+    assert missing["outcome"] == "not_ready"
+    assert missing["registrations"] == []
+
+    not_ready = verify(client, A)
+    assert not_ready["outcome"] == "not_ready"
+    assert not_ready["registrations"] == []
+
+    assert client.probe_calls == []
+    counters = client.get("/status").json()["counters"]
+    assert counters["verify_not_ready"] == 2
+
+
+def test_verify_uid_missing_lists_ready_registrations(client):
+    seed(client, upsert_uid("s1", (A, True, None)), upsert_uid("s2", (A, True, "a")))
+
+    body = verify(client, A)
+
+    assert body["outcome"] == "uid_missing"
+    assert body["registrations"] == [
+        {"slice": "s1", "pod_uid": None},
+        {"slice": "s2", "pod_uid": "a"},
+    ]
+    assert client.probe_calls == []
+
+
+def test_verify_uid_conflict_lists_ready_registrations(client):
+    seed(client, upsert_uid("s1", (A, True, "a")), upsert_uid("s2", (A, True, "b")))
+
+    body = verify(client, A)
+
+    assert body["outcome"] == "uid_conflict"
+    assert body["registrations"] == [
+        {"slice": "s1", "pod_uid": "a"},
+        {"slice": "s2", "pod_uid": "b"},
+    ]
+    assert client.probe_calls == []
+
+
+def test_verify_probe_failure_is_reported_separately(client):
+    seed(client, upsert_uid("s1", (A, True, "a")))
+    client.probe_behavior["error"] = UpstreamError("timeout calling http://backend-a:9000/")
+
+    body = verify(client, A)
+
+    assert body["outcome"] == "probe_failed"
+    assert "timeout" in body["probe_error"]
+    assert body["expected_uid"] == "a"
+    assert body["actual_uid"] is None
+    assert client.get("/status").json()["counters"]["verify_probe_failed"] == 1
+
+
+def test_verify_rejects_bad_address(client):
+    response = client.get("/verify", params={"address": "ftp://x"})
+    assert response.status_code == 422
+
+
+def test_verify_stale_when_uid_flaps_mid_flight(client, monkeypatch):
+    """UID changes and changes back while the probe is in flight: still stale."""
+    seed(client, upsert_uid("s1", (A, True, "a")))
+    entered, release = gated_probe(client, monkeypatch)
+    thread, holder = verify_in_thread(client, A)
+    assert entered.wait(5)
+
+    post_events(client, upsert_uid("s1", (A, True, "b")))
+    post_events(client, upsert_uid("s1", (A, True, "a")))  # recovers before the answer
+
+    release.set()
+    thread.join(5)
+    body = holder["response"].json()
+    assert body["outcome"] == "stale"
+    assert body["stale_reason"] == "uid_changed"
+    assert body["expected_uid"] == "a"
+    assert body["actual_uid"] == "a"  # probe answer still reported for context
+    assert body["generation_end"] > body["generation_start"]
+
+
+def test_verify_stale_when_registration_lost_mid_flight(client, monkeypatch):
+    """Address briefly loses its ready record, then recovers: still stale."""
+    seed(client, upsert_uid("s1", (A, True, "a")))
+    entered, release = gated_probe(client, monkeypatch)
+    thread, holder = verify_in_thread(client, A)
+    assert entered.wait(5)
+
+    post_events(client, upsert_uid("s1", (A, False, "a")))
+    post_events(client, upsert_uid("s1", (A, True, "a")))
+
+    release.set()
+    thread.join(5)
+    body = holder["response"].json()
+    assert body["outcome"] == "stale"
+    assert body["stale_reason"] == "not_ready"
+
+
+def test_verify_stale_when_table_reset_mid_flight(client, monkeypatch):
+    seed(client, upsert_uid("s1", (A, True, "a")))
+    entered, release = gated_probe(client, monkeypatch)
+    thread, holder = verify_in_thread(client, A)
+    assert entered.wait(5)
+
+    client.post("/admin/reset")
+
+    release.set()
+    thread.join(5)
+    body = holder["response"].json()
+    assert body["outcome"] == "stale"
+    assert body["stale_reason"] == "not_ready"
+
+
+def test_verify_ignores_migration_and_other_addresses_mid_flight(client, monkeypatch):
+    """Migration + unrelated edits keep the conclusion as long as the address
+    keeps a complete, consistent registration for the same uid."""
+    seed(client, upsert_uid("s1", (A, True, "a"), (B, True, "b")))
+    entered, release = gated_probe(client, monkeypatch)
+    thread, holder = verify_in_thread(client, A)
+    assert entered.wait(5)
+
+    # A migrates to a new slice with the same uid; B's registration changes.
+    post_events(
+        client,
+        upsert_uid("s1", (B, True, "b2")),
+        upsert_uid("s2", (A, True, "a")),
+    )
+
+    release.set()
+    thread.join(5)
+    body = holder["response"].json()
+    assert body["outcome"] == "match"
+    assert body["expected_uid"] == "a"
+    assert body["generation_end"] > body["generation_start"]
+
+
+def test_verify_stale_via_relist_commit_mid_flight(client, monkeypatch):
+    """A committed full re-list is a table update too: watchers evaluate it."""
+    seed(client, upsert_uid("s1", (A, True, "a")))
+    client.delete(f"/subscription/{active_session(client)}")
+    resync_id = client.post("/resync", json={"total_batches": 2}).json()["resync_id"]
+    # Batch 0 stages a table without A, but the old table keeps serving.
+    client.post(
+        f"/resync/{resync_id}/batches",
+        json={"batch_index": 0, "slices": [{"name": "n1", "endpoints": [
+            {"address": B, "ready": True, "pod_uid": "b"}]}]},
+    )
+
+    entered, release = gated_probe(client, monkeypatch)
+    thread, holder = verify_in_thread(client, A)
+    assert entered.wait(5)
+
+    # The completing batch swaps the whole table; A's registration is gone.
+    client.post(f"/resync/{resync_id}/batches", json={"batch_index": 1, "slices": []})
+
+    release.set()
+    thread.join(5)
+    body = holder["response"].json()
+    assert body["outcome"] == "stale"
+    assert body["stale_reason"] == "not_ready"
+
+
+def test_status_shows_pod_uid(client):
+    seed(client, upsert_uid("s1", (A, True, "a"), (B, True, None)))
+
+    slices = client.get("/status").json()["slices"]
+    assert slices == [
+        {
+            "name": "s1",
+            "endpoints": [
+                {"address": A, "ready": True, "pod_uid": "a"},
+                {"address": B, "ready": True, "pod_uid": None},
+            ],
+        }
+    ]

@@ -12,6 +12,8 @@ set -euo pipefail
 BASE="${1:-http://127.0.0.1:8000}"
 A="${DRILL_A:-http://backend-a:9000}"
 B="${DRILL_B:-http://backend-b:9000}"
+UID_A="${DRILL_UID_A:-a}"
+UID_B="${DRILL_UID_B:-b}"
 JQ="${JQ:-jq}"
 
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
@@ -26,6 +28,10 @@ post() {
   curl -fsS -X POST "$BASE$1" -H 'content-type: application/json' -d "$body"
 }
 get() { curl -fsS "$BASE$1"; }
+verify() { # verify <address> [extra --data-urlencode args...]
+  local addr="$1"; shift
+  curl -fsS -G "$BASE/verify" --data-urlencode "address=$addr" "$@"
+}
 
 section "0. 健康检查"
 get /healthz | "$JQ" -e '.status == "ok"' >/dev/null || fail "gateway unhealthy"
@@ -107,7 +113,75 @@ curl -fsS -X DELETE "$BASE/resync/$rid2" | "$JQ" -e '.status == "aborted"' >/dev
 [ "$(get /status | "$JQ" -c '.ready_addresses')" = "[\"$A\",\"$B\"]" ] || fail "abort changed table"
 pass "放弃后仍是 A/B"
 
-section "10. /docs 可访问"
+section "10. 身份核验：登记 UID 与后端 backend_id 一致 -> match"
+post /admin/reset "{\"slices\":[{\"name\":\"id-slice\",\"endpoints\":[{\"address\":\"$A\",\"ready\":true,\"pod_uid\":\"$UID_A\"},{\"address\":\"$B\",\"ready\":true,\"pod_uid\":\"$UID_B\"}]}]}" >/dev/null
+out=$(verify "$A")
+echo "$out" | "$JQ" -e --arg uid "$UID_A" \
+  '.outcome == "match" and .expected_uid == $uid and .actual_uid == $uid' >/dev/null \
+  || fail "expected match, got $out"
+pass "match：expected=actual=$UID_A"
+
+section "11. 身份不符：登记的还是旧 UID，后端已换 Pod -> mismatch"
+sid=$(post /subscription | "$JQ" -r .session_id)
+post "/subscription/$sid/events" "{\"events\":[{\"kind\":\"upsert\",\"slice_name\":\"id-slice\",\"endpoints\":[{\"address\":\"$A\",\"ready\":true,\"pod_uid\":\"stale-uid\"},{\"address\":\"$B\",\"ready\":true,\"pod_uid\":\"$UID_B\"}]}]}" >/dev/null
+out=$(verify "$A")
+echo "$out" | "$JQ" -e --arg uid "$UID_A" \
+  '.outcome == "mismatch" and .expected_uid == "stale-uid" and .actual_uid == $uid' >/dev/null \
+  || fail "expected mismatch, got $out"
+pass "mismatch：expected=stale-uid，actual=$UID_A（登记过期，该查后端侧）"
+
+section "12. 登记缺项 / 冲突：列出各就绪分片的登记值，不发探测"
+post "/subscription/$sid/events" "{\"events\":[
+  {\"kind\":\"upsert\",\"slice_name\":\"id-slice\",\"endpoints\":[{\"address\":\"$A\",\"ready\":true,\"pod_uid\":\"$UID_A\"}]},
+  {\"kind\":\"upsert\",\"slice_name\":\"id-slice-b\",\"endpoints\":[{\"address\":\"$A\",\"ready\":true}]}]}" >/dev/null
+out=$(verify "$A")
+echo "$out" | "$JQ" -e '.outcome == "uid_missing" and (.registrations | length) == 2' >/dev/null \
+  || fail "expected uid_missing, got $out"
+pass "uid_missing：$(echo "$out" | "$JQ" -c .registrations)"
+post "/subscription/$sid/events" "{\"events\":[{\"kind\":\"upsert\",\"slice_name\":\"id-slice-b\",\"endpoints\":[{\"address\":\"$A\",\"ready\":true,\"pod_uid\":\"other\"}]}]}" >/dev/null
+out=$(verify "$A")
+echo "$out" | "$JQ" -e '.outcome == "uid_conflict"' >/dev/null || fail "expected uid_conflict, got $out"
+pass "uid_conflict：$(echo "$out" | "$JQ" -c .registrations)"
+
+section "13. 未就绪单独报告（not_ready）"
+post "/subscription/$sid/events" "{\"events\":[
+  {\"kind\":\"upsert\",\"slice_name\":\"id-slice\",\"endpoints\":[{\"address\":\"$A\",\"ready\":false,\"pod_uid\":\"$UID_A\"}]},
+  {\"kind\":\"delete\",\"slice_name\":\"id-slice-b\"}]}" >/dev/null
+out=$(verify "$A")
+echo "$out" | "$JQ" -e '.outcome == "not_ready" and (.registrations | length) == 0' >/dev/null \
+  || fail "expected not_ready, got $out"
+pass "not_ready：无就绪记录，未发探测"
+# 恢复 A 就绪、UID 归位，供后面的在途演示使用
+post "/subscription/$sid/events" "{\"events\":[{\"kind\":\"upsert\",\"slice_name\":\"id-slice\",\"endpoints\":[{\"address\":\"$A\",\"ready\":true,\"pod_uid\":\"$UID_A\"},{\"address\":\"$B\",\"ready\":true,\"pod_uid\":\"$UID_B\"}]}]}" >/dev/null
+
+section "14. 在途更新：探测期间 UID 变过 -> stale（即使已恢复）"
+verify "$A" --data-urlencode probe_delay_ms=3000 --data-urlencode timeout=15 > /tmp/demo-verify.json &
+vpid=$!
+sleep 0.5
+post "/subscription/$sid/events" "{\"events\":[{\"kind\":\"upsert\",\"slice_name\":\"id-slice\",\"endpoints\":[{\"address\":\"$A\",\"ready\":true,\"pod_uid\":\"flipped\"},{\"address\":\"$B\",\"ready\":true,\"pod_uid\":\"$UID_B\"}]}]}" >/dev/null
+post "/subscription/$sid/events" "{\"events\":[{\"kind\":\"upsert\",\"slice_name\":\"id-slice\",\"endpoints\":[{\"address\":\"$A\",\"ready\":true,\"pod_uid\":\"$UID_A\"},{\"address\":\"$B\",\"ready\":true,\"pod_uid\":\"$UID_B\"}]}]}" >/dev/null
+wait $vpid
+out=$(cat /tmp/demo-verify.json)
+echo "$out" | "$JQ" -e '.outcome == "stale" and .stale_reason == "uid_changed"' >/dev/null \
+  || fail "expected stale, got $out"
+pass "stale：探测期间 UID 一度变为 flipped，恢复后仍报过期"
+
+section "15. 在途更新：迁片 / 调整其他地址不影响结论"
+verify "$A" --data-urlencode probe_delay_ms=3000 --data-urlencode timeout=15 > /tmp/demo-verify.json &
+vpid=$!
+sleep 0.5
+# A 迁到 id-slice-b（UID 不变），B 的登记同时调整
+post "/subscription/$sid/events" "{\"events\":[
+  {\"kind\":\"upsert\",\"slice_name\":\"id-slice\",\"endpoints\":[{\"address\":\"$B\",\"ready\":true,\"pod_uid\":\"$UID_B\"}]},
+  {\"kind\":\"upsert\",\"slice_name\":\"id-slice-b\",\"endpoints\":[{\"address\":\"$A\",\"ready\":true,\"pod_uid\":\"$UID_A\"}]}]}" >/dev/null
+wait $vpid
+out=$(cat /tmp/demo-verify.json)
+echo "$out" | "$JQ" -e --arg uid "$UID_A" '.outcome == "match" and .actual_uid == $uid' >/dev/null \
+  || fail "expected match after migration, got $out"
+pass "A 迁片且 UID 不变，结论照常 match"
+curl -fsS -X DELETE "$BASE/subscription/$sid" >/dev/null
+
+section "16. /docs 可访问"
 curl -fsS -o /dev/null "$BASE/docs" || fail "/docs unavailable"
 pass "/docs 200"
 

@@ -41,11 +41,28 @@ class EndpointIn(BaseModel):
         examples=["http://backend-a:9000"],
     )
     ready: bool = Field(True, description="该分片是否把此地址标为就绪")
+    pod_uid: str | None = Field(
+        None,
+        min_length=1,
+        max_length=128,
+        description="可选：该地址对应的 Pod UID（对照后端上报的 backend_id）",
+        examples=["a"],
+    )
 
     @field_validator("address")
     @classmethod
     def _check_address(cls, value: str) -> str:
         return normalize_address(value)
+
+    @field_validator("pod_uid")
+    @classmethod
+    def _strip_pod_uid(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        uid = value.strip()
+        if not uid:
+            raise ValueError("pod_uid must not be empty when provided")
+        return uid
 
 
 class SliceIn(BaseModel):
@@ -255,6 +272,7 @@ class AbortResyncResponse(BaseModel):
 class EndpointView(BaseModel):
     address: str
     ready: bool
+    pod_uid: str | None = None
 
 
 class SliceView(BaseModel):
@@ -304,6 +322,57 @@ class StatusResponse(BaseModel):
 class ResetResponse(BaseModel):
     generation: int
     ready_addresses: list[str]
+
+
+# --------------------------------------------------------------------- verify
+
+VerifyOutcome = Literal[
+    "match",
+    "mismatch",
+    "stale",
+    "not_ready",
+    "uid_missing",
+    "uid_conflict",
+    "probe_failed",
+]
+
+VerifyStaleReason = Literal["not_ready", "uid_missing", "uid_conflict", "uid_changed"]
+
+
+class VerifyRegistrationView(BaseModel):
+    """One ready slice's registered pod uid for the checked address."""
+
+    slice: str
+    pod_uid: str | None
+
+
+class VerifyResponse(BaseModel):
+    address: str
+    outcome: VerifyOutcome = Field(
+        ...,
+        description=(
+            "match=登记 UID 与后端 backend_id 一致；mismatch=不一致；"
+            "stale=探测期间该地址一度失去核验资格或 UID 变过（即使已恢复）；"
+            "not_ready=当前生效分片里没有该地址的就绪记录；"
+            "uid_missing=有就绪分片没填 pod_uid；uid_conflict=各就绪分片填了不同 UID；"
+            "probe_failed=对后端的 GET 探测失败"
+        ),
+    )
+    expected_uid: str | None = Field(None, description="分片登记推导出的预期身份（探测前快照）")
+    actual_uid: str | None = Field(None, description="样例后端回包里的 backend_id（探测成功时）")
+    backend: str | None = Field(None, description="样例后端回包里的 backend 名称（探测成功时）")
+    registrations: list[VerifyRegistrationView] = Field(
+        default_factory=list,
+        description="探测时各就绪分片对该地址的登记值（按分片名排序）",
+    )
+    probe_error: str | None = Field(None, description="探测失败原因（outcome=probe_failed 时）")
+    probe_duration_ms: float | None = Field(None, description="探测耗时（毫秒）")
+    stale_reason: VerifyStaleReason | None = Field(
+        None, description="探测期间登记被破坏的方式（outcome=stale 或探测期间曾失格时）"
+    )
+    stale_detail: str | None = Field(None, description="失格发生的代际与细节")
+    generation_start: int = Field(..., description="开始核验时的分片表代际")
+    generation_end: int = Field(..., description="给出结论时的分片表代际")
 
 
 class ResetRequest(BaseModel):
